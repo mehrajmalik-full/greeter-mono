@@ -55,9 +55,11 @@ echo "Target:     $TARGET_OWNER/$TARGET_REPO"
 echo "Owner type: $OWNER_TYPE"
 echo ""
 
-# Create temp dir for downloads
-TEMP_DIR=$(mktemp -d)
-echo "Temp dir:   $TEMP_DIR"
+# Download dir — persisted in ~/Downloads for backup
+BACKUP_DIR="$HOME/Downloads/maven-migration-${SOURCE_REPO}-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$BACKUP_DIR"
+TEMP_DIR="$BACKUP_DIR"
+echo "Download dir: $BACKUP_DIR"
 echo ""
 
 # Artifact types to migrate
@@ -79,7 +81,6 @@ packages=$(GH_TOKEN=$GH_SOURCE_PAT gh api --paginate \
 
 if [ -z "$packages" ]; then
     echo "No Maven packages found in $SOURCE_OWNER/$SOURCE_REPO"
-    rm -rf "$TEMP_DIR"
     exit 0
 fi
 
@@ -153,22 +154,40 @@ while IFS= read -r package_name; do
     echo "  [Step 2] Deleting from source..."
     echo ""
 
-    while IFS= read -r version_line; do
-        version_id=$(echo "$version_line" | cut -d ' ' -f 1)
-        version=$(echo "$version_line" | cut -d ' ' -f 2)
+    version_count=$(echo "$version_data" | wc -l | tr -d ' ')
 
+    if [ "$version_count" -eq 1 ]; then
+        # Only one version — must delete entire package (GitHub API rejects last-version delete)
         http_code=$(GH_TOKEN=$GH_SOURCE_PAT gh api --method DELETE \
-            "/$OWNER_TYPE/$SOURCE_OWNER/packages/maven/$package_name/versions/$version_id" \
+            "/$OWNER_TYPE/$SOURCE_OWNER/packages/maven/$package_name" \
             2>&1) && delete_status=0 || delete_status=1
 
+        version=$(echo "$version_data" | cut -d ' ' -f 2)
         if [ "$delete_status" -eq 0 ]; then
-            echo "    [$version] (ID: $version_id) — deleted"
+            echo "    [$version] entire package deleted (single version)"
             DELETE_OK=$((DELETE_OK + 1))
         else
-            echo "    [$version] (ID: $version_id) — delete failed: $http_code"
+            echo "    [$version] package delete failed: $http_code"
             DELETE_FAIL=$((DELETE_FAIL + 1))
         fi
-    done <<< "$version_data"
+    else
+        while IFS= read -r version_line; do
+            version_id=$(echo "$version_line" | cut -d ' ' -f 1)
+            version=$(echo "$version_line" | cut -d ' ' -f 2)
+
+            http_code=$(GH_TOKEN=$GH_SOURCE_PAT gh api --method DELETE \
+                "/$OWNER_TYPE/$SOURCE_OWNER/packages/maven/$package_name/versions/$version_id" \
+                2>&1) && delete_status=0 || delete_status=1
+
+            if [ "$delete_status" -eq 0 ]; then
+                echo "    [$version] (ID: $version_id) — deleted"
+                DELETE_OK=$((DELETE_OK + 1))
+            else
+                echo "    [$version] (ID: $version_id) — delete failed: $http_code"
+                DELETE_FAIL=$((DELETE_FAIL + 1))
+            fi
+        done <<< "$version_data"
+    fi
 
     if [ "$DELETE_FAIL" -gt 0 ]; then
         echo ""
@@ -226,6 +245,5 @@ echo "  Downloads:  $DOWNLOAD_OK ok, $DOWNLOAD_FAIL failed"
 echo "  Deletes:    $DELETE_OK ok, $DELETE_FAIL failed"
 echo "  Uploads:    $UPLOAD_OK ok, $UPLOAD_SKIP skipped, $UPLOAD_FAIL failed"
 echo ""
-echo "Cleaning up temp dir..."
-rm -rf "$TEMP_DIR"
+echo "Artifacts saved to: $BACKUP_DIR"
 echo "Done."
